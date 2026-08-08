@@ -114,16 +114,18 @@ namespace packer {
         if ( regions.size( ) > MAX_REGIONS )
             throw std::runtime_error( "stub has room for only 64 encrypted regions" );
 
-        const auto & stub_arr = ( pe.arch( ) == Arch::X64 ) ? k_stub_x64 : k_stub_x86;
+        const bool is_x64 = pe.arch( ) == Arch::X64;
+        const std::uint8_t * stub_data = is_x64 ? k_stub_x64.data( ) : k_stub_x86.data( );
+        const std::size_t    stub_size = is_x64 ? k_stub_x64.size( ) : k_stub_x86.size( );
 
         std::vector<std::uint8_t> blob;
         if ( opts.anti_disasm ) blob.insert( blob.end( ),
                                              std::begin( ANTI_DISASM_PREAMBLE ),
                                              std::end( ANTI_DISASM_PREAMBLE ) );
         const auto stub_off = static_cast< std::uint32_t >( blob.size( ) );
-        blob.insert( blob.end( ), stub_arr.begin( ), stub_arr.end( ) );
+        blob.insert( blob.end( ), stub_data, stub_data + stub_size );
 
-        const auto patch_off = stub_off + find_magic( stub_arr.data( ), stub_arr.size( ), MAGIC_STUB_RVA );
+        const auto patch_off = stub_off + find_magic( stub_data, stub_size, MAGIC_STUB_RVA );
         const auto stub      = pe.append_section( ".pkr", blob, 0, STUB_CHARS );
 
         patch_table( pe.section_bytes( stub.index ) + patch_off,

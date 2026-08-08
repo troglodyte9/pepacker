@@ -1,0 +1,42 @@
+# build
+build/
+out/
+cmake-build-*/
+CMakeCache.txt
+CMakeFiles/
+CMakeUserPresets.json
+CMakeSettings.json
+compile_commands.json
+
+# generated stubs (regenerated from stub/*.asm by cmake)
+generated/
+*.inc
+*.bin
+*.obj
+*.o
+*.exe
+*.pdb
+*.ilk
+*.exp
+*.lib
+
+# msvc / visual studio
+.vs/
+*.vcxproj
+*.vcxproj.filters
+*.vcxproj.user
+*.sln
+*.suo
+*.opendb
+*.db
+
+# jetbrains / vscode
+.idea/
+.vscode/
+*.iml
+
+# misc
+*.log
+*.tmp
+Thumbs.db
+.DS_Store
