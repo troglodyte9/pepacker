@@ -1,5 +1,6 @@
 #include "protect.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -25,9 +26,27 @@ namespace packer {
         0xEB, 0x02, 0x0F, 0xFF,
     };
 
+    constexpr std::size_t LOADER_DIRS[] = {
+        1,   // import
+        2,   // resource
+        3,   // exception
+        6,   // debug
+        9,   // tls
+        10,  // load config
+        11,  // bound import
+        12,  // iat
+        13,  // delay import
+        14,  // com descriptor
+    };
+
     struct Region
     {
         std::uint32_t rva, size;
+    };
+
+    struct Range
+    {
+        std::uint32_t start, end;
     };
 
     namespace detail {
@@ -57,6 +76,137 @@ namespace packer {
             return false;
         }
 
+        void add_clipped( std::vector<Range> & out,
+                          std::uint32_t sec_start, std::uint32_t sec_end,
+                          std::uint32_t rva, std::uint32_t size )
+        {
+            if ( size == 0 ) return;
+            const auto s = std::max( rva, sec_start );
+            const auto e = std::min( rva + size, sec_end );
+            if ( s < e ) out.push_back( { s, e } );
+        }
+
+        void chase_imports( const PeFile & pe, PeFile::DataDir dir,
+                            std::uint32_t sec_start, std::uint32_t sec_end,
+                            std::vector<Range> & out )
+        {
+            const std::uint32_t thunk_size  = pe.pointer_size( );
+            const std::uint64_t ordinal_bit = pe.arch( ) == Arch::X64
+                ? 0x8000000000000000ull : 0x80000000ull;
+
+            for ( std::uint32_t rva = dir.va; rva + 20 <= dir.va + dir.size; rva += 20 ) {
+                const auto oft      = pe.read_at_rva<std::uint32_t>( rva + 0 );
+                const auto name_rva = pe.read_at_rva<std::uint32_t>( rva + 12 );
+                const auto ft       = pe.read_at_rva<std::uint32_t>( rva + 16 );
+                if ( oft == 0 && name_rva == 0 && ft == 0 ) break;
+
+                if ( name_rva ) {
+                    const auto len = pe.strlen_at_rva( name_rva );
+                    add_clipped( out, sec_start, sec_end, name_rva,
+                                 static_cast< std::uint32_t >( len + 1 ) );
+                }
+
+                const auto thunks = oft ? oft : ft;
+                if ( !thunks ) continue;
+
+                std::uint32_t t = thunks;
+                for ( ; ; t += thunk_size ) {
+                    const auto v = pe.read_ptr_at_rva( t );
+                    if ( v == 0 ) break;
+                    if ( t - thunks > 0x10000 ) break;
+
+                    if ( v & ordinal_bit ) continue;
+
+                    const auto iibn = static_cast< std::uint32_t >( v );
+                    const auto len  = pe.strlen_at_rva( iibn + 2 );  // skip hint
+                    add_clipped( out, sec_start, sec_end, iibn,
+                                 static_cast< std::uint32_t >( 2 + len + 1 ) );
+                }
+                add_clipped( out, sec_start, sec_end, thunks, ( t - thunks ) + thunk_size );
+            }
+        }
+
+        void chase_tls( const PeFile & pe, PeFile::DataDir dir,
+                        std::uint32_t sec_start, std::uint32_t sec_end,
+                        std::vector<Range> & out )
+        {
+            const std::uint32_t ptr_size = pe.pointer_size( );
+
+            const auto start_va = pe.read_ptr_at_rva( dir.va + 0 * ptr_size );
+            const auto end_va   = pe.read_ptr_at_rva( dir.va + 1 * ptr_size );
+            const auto index_va = pe.read_ptr_at_rva( dir.va + 2 * ptr_size );
+            const auto cb_va    = pe.read_ptr_at_rva( dir.va + 3 * ptr_size );
+
+            if ( start_va && end_va > start_va )
+                add_clipped( out, sec_start, sec_end,
+                             pe.va_to_rva( start_va ),
+                             static_cast< std::uint32_t >( end_va - start_va ) );
+
+            if ( index_va )
+                add_clipped( out, sec_start, sec_end, pe.va_to_rva( index_va ), 4 );
+
+            if ( cb_va ) {
+                const auto cb_rva = pe.va_to_rva( cb_va );
+                for ( std::uint32_t off = 0; off < 0x1000; off += ptr_size ) {
+                    const auto v = pe.read_ptr_at_rva( cb_rva + off );
+                    if ( v == 0 ) {
+                        add_clipped( out, sec_start, sec_end, cb_rva, off + ptr_size );
+                        break;
+                    }
+                }
+            }
+        }
+
+        // coalesce ranges that are within `gap_tolerance` bytes of each other,
+        // absorbing small alignment padding between them.
+        std::vector<Range> merge( std::vector<Range> in, std::uint32_t gap_tolerance = 0 )
+        {
+            std::sort( in.begin( ), in.end( ),
+                       []( Range a, Range b ) { return a.start < b.start; } );
+            std::vector<Range> out;
+            for ( auto r : in ) {
+                if ( !out.empty( ) && r.start <= out.back( ).end + gap_tolerance )
+                    out.back( ).end = std::max( out.back( ).end, r.end );
+                else
+                    out.push_back( r );
+            }
+            return out;
+        }
+
+        std::vector<Range> subtract( Range whole, const std::vector<Range> & protected_ )
+        {
+            std::vector<Range> out;
+            auto cursor = whole.start;
+            for ( const auto & p : protected_ ) {
+                if ( p.end <= cursor ) continue;
+                if ( p.start >= whole.end ) break;
+                if ( cursor < p.start ) out.push_back( { cursor, p.start } );
+                cursor = std::max( cursor, p.end );
+            }
+            if ( cursor < whole.end ) out.push_back( { cursor, whole.end } );
+            return out;
+        }
+
+        std::vector<Range> plan_encrypt_ranges( const PeFile & pe, const PeFile::Section & s )
+        {
+            const auto sec_start = s.rva;
+            const auto sec_end   = s.rva + s.rsize;
+
+            std::vector<Range> protected_;
+            for ( auto idx : LOADER_DIRS ) {
+                const auto d = pe.data_dir( idx );
+                add_clipped( protected_, sec_start, sec_end, d.va, d.size );
+            }
+
+            const auto import_dir = pe.data_dir( 1 );
+            if ( import_dir.size ) chase_imports( pe, import_dir, sec_start, sec_end, protected_ );
+
+            const auto tls_dir = pe.data_dir( 9 );
+            if ( tls_dir.size ) chase_tls( pe, tls_dir, sec_start, sec_end, protected_ );
+
+            return subtract( { sec_start, sec_end }, merge( std::move( protected_ ), 16 ) );
+        }
+
         std::vector<Region> encrypt_sections( PeFile & pe, const Options & opts,
                                               std::uint32_t seed )
         {
@@ -65,11 +215,17 @@ namespace packer {
                 const auto s = pe.section( i );
                 if ( !should_encrypt( s, opts ) || s.rsize == 0 ) continue;
 
-                xor_stream( pe.section_bytes( i ), s.rsize, seed );
-                pe.set_section_writable( i );
-                regions.push_back( { s.rva, s.rsize } );
-                std::printf( "  encrypt %-8s rva=0x%08X size=0x%08X\n",
-                             s.name, s.rva, s.rsize );
+                auto * base = pe.section_bytes( i );
+                bool   any  = false;
+                for ( const auto & r : plan_encrypt_ranges( pe, s ) ) {
+                    const auto size = r.end - r.start;
+                    xor_stream( base + ( r.start - s.rva ), size, seed );
+                    regions.push_back( { r.start, size } );
+                    std::printf( "  encrypt %-8s rva=0x%08X size=0x%08X\n",
+                                 s.name, r.start, size );
+                    any = true;
+                }
+                if ( any ) pe.set_section_writable( i );
             }
             return regions;
         }
