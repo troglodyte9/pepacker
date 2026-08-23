@@ -17,7 +17,7 @@ packer <in.exe> <out.exe> [options]
 
 ## build
 
-needs cmake, a c++17 compiler and nasm on `PATH`.
+needs cmake, a c++17 compiler and nasm
 
 ```
 cmake -S . -B build
